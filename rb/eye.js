@@ -1,10 +1,13 @@
 /*
  * Retro Bowl — Eye Aim (webcam gaze tracking)
  * ---------------------------------------------------------------------------
- * Your webcam tracks where you look (WebGazer.js) and an on-screen crosshair
- * follows your gaze. Click (or press SPACE) and the ball is thrown to wherever
- * you are looking — hold the button and look farther away to throw with more
- * power, exactly like dragging with the mouse.
+ * Self-contained eye tracker: Google MediaPipe Face Landmarker detects your
+ * face each frame (no external eye-tracking library), and a small ridge
+ * regression — trained by your clicks during calibration — maps your eye and
+ * head features to screen positions. The crosshair follows your gaze; click
+ * (or SPACE) and the ball is thrown to wherever you are looking. Hold the
+ * button and look farther away to throw with more power, exactly like a
+ * mouse drag.
  *
  *   Look around ......... aim the crosshair with your eyes
  *   Click / SPACE ....... press = start throw, look to aim, release = throw
@@ -18,16 +21,23 @@
 	if (window.__rbEye) return;
 	window.__rbEye = true;
 
-	var WEBGAZER_SRCS = [
-		'https://cdn.jsdelivr.net/npm/webgazer@2.1.0/dist/webgazer.min.js',
-		'https://unpkg.com/webgazer@2.1.0/dist/webgazer.min.js'
-	];
+	var VISION_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+	var WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+	var MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
 	var SMOOTH = 0.25;        // fraction of raw gaze error applied per frame
 	var DEADZONE = 2.5;       // px of raw movement ignored (jitter filter)
 	var MIN_HOLD = 130;       // ms a synthesized press is held, minimum
 	var CLICKS_PER_DOT = 3;
-	var MOVE_EVERY = 150;     // ms between extra move samples per dot
-	var STALE_MS = 1200;      // no prediction for this long = "no face"
+	var MOVE_EVERY = 200;     // ms between extra training samples per dot
+	var MAX_SAMPLES = 400;
+	var STALE_MS = 1200;      // no face for this long = "no face"
+
+	// MediaPipe FaceMesh landmark indices
+	var L_OUTER = 33, L_INNER = 133, R_INNER = 362, R_OUTER = 263;
+	var L_IRIS = 468, R_IRIS = 473;
+	var NOSE = 1, TOP = 10, CHIN = 152, SIDE_L = 234, SIDE_R = 454;
+	var FEAT_DIM = 14;
 
 	var CURSOR = 'data:image/svg+xml;utf8,' + encodeURIComponent(
 		'<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44">' +
@@ -50,10 +60,11 @@
 	var overlayText = null;
 	var dot = null;
 	var checkActions = null;
+	var video = null;
+	var videoWrap = null;
 
 	var gazeX = 0, gazeY = 0;      // smoothed gaze (client px)
 	var rawX = 0, rawY = 0;        // latest raw prediction
-	var offX = 0, offY = 0;        // calibration offset correction
 	var haveGaze = false;
 	var lastPredAt = 0;
 	var staleUI = false;
@@ -63,14 +74,18 @@
 	var downAt = 0;
 	var pendingUp = false;
 	var dispatching = false;
-	var wgLoading = false;
+	var engineLoading = false;
+	var landmarker = null;
+	var stream = null;
+	var lastVideoTime = -1;
+	var samples = [];              // {f: Float64Array, x, y}
+	var weightsX = null, weightsY = null;
 	var moveTimer = null;
-	var findTimer = null;
+	var lastSampleAt = 0;
+	var lastShownCount = -1;
 	var calX = 0, calY = 0;
 	var calIndex = 0, calClicks = 0;
-	var errSumX = 0, errSumY = 0, errSumN = 0;
-
-	function wg() { return window.webgazer; }
+	var sampleCountAtStart = 0;
 
 	function gameCanvas() {
 		if (canvas && canvas.isConnected) return canvas;
@@ -141,17 +156,147 @@
 		moveMarker();
 	}
 
-	// --- gaze listener ----------------------------------------------------------
+	// --- feature extraction ------------------------------------------------------
+	// Returns a Float64Array of FEAT_DIM features describing iris position within
+	// each eye plus head pose proxies, all scale-normalised by inter-ocular width.
 
-	function onGaze(data) {
-		if (!data || typeof data.x !== 'number' || typeof data.y !== 'number') return;
-		rawX = data.x + offX;
-		rawY = data.y + offY;
-		haveGaze = true;
-		lastPredAt = performance.now();
+	function dist(ax, ay, bx, by) {
+		var dx = ax - bx, dy = ay - by;
+		return Math.sqrt(dx * dx + dy * dy) || 1e-6;
 	}
 
-	// --- calibration ------------------------------------------------------------
+	function feats(lm) {
+		var iod = dist(lm[L_OUTER].x, lm[L_OUTER].y, lm[L_INNER].x, lm[L_INNER].y);
+		if (iod < 0.005) return null; // face too far / degenerate
+		var f = new Float64Array(FEAT_DIM);
+		var i = 0;
+		f[i++] = (lm[L_IRIS].x - lm[L_OUTER].x) / iod;
+		f[i++] = (lm[L_IRIS].y - lm[L_OUTER].y) / iod;
+		f[i++] = (lm[L_IRIS].x - lm[L_INNER].x) / iod;
+		f[i++] = (lm[L_IRIS].y - lm[L_INNER].y) / iod;
+		f[i++] = (lm[R_IRIS].x - lm[R_INNER].x) / iod;
+		f[i++] = (lm[R_IRIS].y - lm[R_INNER].y) / iod;
+		f[i++] = (lm[R_IRIS].x - lm[R_OUTER].x) / iod;
+		f[i++] = (lm[R_IRIS].y - lm[R_OUTER].y) / iod;
+		f[i++] = (lm[NOSE].x - (lm[SIDE_L].x + lm[SIDE_R].x) / 2) / iod;  // head yaw
+		f[i++] = (lm[NOSE].y - (lm[TOP].y + lm[CHIN].y) / 2) / iod;       // head pitch
+		f[i++] = (lm[TOP].x + lm[CHIN].x + lm[SIDE_L].x + lm[SIDE_R].x) / 4;  // face pos x
+		f[i++] = (lm[TOP].y + lm[CHIN].y + lm[SIDE_L].y + lm[SIDE_R].y) / 4;  // face pos y
+		f[i++] = dist(lm[SIDE_L].x, lm[SIDE_L].y, lm[SIDE_R].x, lm[SIDE_R].y); // face size
+		f[i++] = 1; // bias
+		return f;
+	}
+
+	function applyWeights(w, f) {
+		var s = 0;
+		for (var i = 0; i < FEAT_DIM; i++) s += w[i] * f[i];
+		return s;
+	}
+
+	// --- ridge regression (normal equations + Gaussian elimination) ----------------
+
+	function trainRidge(list) {
+		var n = list.length;
+		if (n < FEAT_DIM * 2) return null;
+		// A = X^T X + lambda*I ; b = X^T y
+		var A = [], bX = new Float64Array(FEAT_DIM), bY = new Float64Array(FEAT_DIM);
+		var i, j, k, r, f1, f2;
+		for (i = 0; i < FEAT_DIM; i++) A.push(new Float64Array(FEAT_DIM));
+		for (r = 0; r < n; r++) {
+			f1 = list[r].f;
+			for (i = 0; i < FEAT_DIM; i++) {
+				bX[i] += f1[i] * list[r].x;
+				bY[i] += f1[i] * list[r].y;
+				for (j = 0; j < FEAT_DIM; j++) A[i][j] += f1[i] * f1[j];
+			}
+		}
+		var trace = 0;
+		for (i = 0; i < FEAT_DIM; i++) trace += A[i][i];
+		var lam = 1e-3 * trace / FEAT_DIM;
+		for (i = 0; i < FEAT_DIM; i++) A[i][i] += lam;
+
+		function solve(rhs) {
+			var M = [];
+			for (i = 0; i < FEAT_DIM; i++) {
+				var row = new Float64Array(FEAT_DIM + 1);
+				for (j = 0; j < FEAT_DIM; j++) row[j] = A[i][j];
+				row[FEAT_DIM] = rhs[i];
+				M.push(row);
+			}
+			for (i = 0; i < FEAT_DIM; i++) {
+				var piv = i;
+				for (r = i + 1; r < FEAT_DIM; r++) if (Math.abs(M[r][i]) > Math.abs(M[piv][i])) piv = r;
+				if (Math.abs(M[piv][i]) < 1e-12) return null;
+				var t = M[i]; M[i] = M[piv]; M[piv] = t;
+				for (r = 0; r < FEAT_DIM; r++) {
+					if (r === i) continue;
+					var fac = M[r][i] / M[i][i];
+					if (!fac) continue;
+					for (j = i; j <= FEAT_DIM; j++) M[r][j] -= fac * M[i][j];
+				}
+			}
+			var w = new Float64Array(FEAT_DIM);
+			for (i = 0; i < FEAT_DIM; i++) w[i] = M[i][FEAT_DIM] / M[i][i];
+			return w;
+		}
+
+		var wx = solve(bX);
+		var wy = solve(bY);
+		if (!wx || !wy) return null;
+		return { wx: wx, wy: wy };
+	}
+
+	function hasModel() {
+		return !!(weightsX && weightsY);
+	}
+
+	// --- detection loop ---------------------------------------------------------------
+
+	var detectRaf = null;
+
+	function detectLoop() {
+		detectRaf = requestAnimationFrame(detectLoop);
+		if (!landmarker || !video || video.readyState < 2) return;
+		if (video.currentTime === lastVideoTime) return;
+		lastVideoTime = video.currentTime;
+		var res;
+		try {
+			res = landmarker.detectForVideo(video, performance.now());
+		} catch (e) {
+			return;
+		}
+		var lms = res && res.faceLandmarks && res.faceLandmarks[0];
+		if (!lms) return;
+		lastPredAt = performance.now();
+		var f = feats(lms);
+		if (!f) return;
+
+		if (phase === 'on' && hasModel()) {
+			rawX = applyWeights(weightsX, f);
+			rawY = applyWeights(weightsY, f);
+			haveGaze = true;
+		} else if (phase === 'calibrating') {
+			// continuous training samples at the calibration dot
+			var now = performance.now();
+			if (now - lastSampleAt > MOVE_EVERY) {
+				lastSampleAt = now;
+				pushSample(f, calX, calY, false);
+			}
+			if (samples.length !== lastShownCount) {
+				lastShownCount = samples.length;
+				overlayText.innerHTML = 'CALIBRATING ' + (calIndex + 1) + '/9 &mdash; LOOK at the dot, then CLICK it ' +
+					CLICKS_PER_DOT + ' times<br><span style="opacity:.75">tracking your face: ' + samples.length +
+					' samples &mdash; keep your head still</span>';
+			}
+		}
+	}
+
+	function pushSample(f, x, y, isClick) {
+		samples.push({ f: f, x: x, y: y, c: isClick });
+		if (samples.length > MAX_SAMPLES) samples.shift();
+	}
+
+	// --- calibration ------------------------------------------------------------------
 
 	var DOTS = [
 		[0.12, 0.14], [0.5, 0.12], [0.88, 0.14],
@@ -180,33 +325,19 @@
 		sendUp();
 		phase = 'calibrating';
 		paused = false;
-		errSumX = 0; errSumY = 0; errSumN = 0; offX = 0; offY = 0;
 		if (marker) marker.style.display = 'none';
 		overlay.style.display = 'block';
 		checkActions.style.display = 'none';
 		showPreview(true);
+		sampleCountAtStart = samples.length;
 		showDot(0);
 		setToggleLabel();
-		if (moveTimer) clearInterval(moveTimer);
-		moveTimer = setInterval(function () {
-			if (phase === 'calibrating' && wg()) {
-				try { wg().recordScreenPosition(calX, calY, 'move'); } catch (e) {}
-			}
-		}, MOVE_EVERY);
 	}
 
 	function onCalClick(e) {
 		e.preventDefault();
 		e.stopPropagation();
-		if (phase !== 'calibrating' || !wg()) return;
-		try { wg().recordScreenPosition(calX, calY, 'click'); } catch (err) {}
-		// collect the average prediction error at calibration targets, used
-		// afterwards as a constant offset correction for this session
-		if (haveGaze && performance.now() - lastPredAt < STALE_MS) {
-			errSumX += calX - rawX;
-			errSumY += calY - rawY;
-			errSumN++;
-		}
+		if (phase !== 'calibrating') return;
 		calClicks++;
 		if (calClicks >= CLICKS_PER_DOT) {
 			calIndex++;
@@ -216,68 +347,64 @@
 	}
 
 	function finishCalibration() {
-		if (moveTimer) { clearInterval(moveTimer); moveTimer = null; }
-		if (errSumN > 4) {
-			offX = errSumX / errSumN;
-			offY = errSumY / errSumN;
-		}
 		phase = 'checking';
+		var trained = samples.length >= sampleCountAtStart + DOTS.length * 2;
+		var model = trained ? trainRidge(samples) : null;
+		if (model) {
+			weightsX = model.wx;
+			weightsY = model.wy;
+		}
 		if (marker) marker.style.display = 'block';
-		overlayText.innerHTML = 'TEST: look around the field &mdash; does the crosshair follow your eyes?<br>' +
-			'<span style="opacity:.75">the game is frozen behind this box until you confirm</span>';
-		checkActions.style.display = 'flex';
+		overlay.style.background = 'rgba(0,0,0,0.35)';
+		if (model) {
+			overlayText.innerHTML = 'TEST: look around the field &mdash; does the crosshair follow your eyes?<br>' +
+				'<span style="opacity:.75">' + samples.length + ' samples trained &mdash; click LOOKS GOOD to play</span>';
+			checkActions.style.display = 'flex';
+		} else {
+			overlayText.innerHTML = 'NOT ENOUGH TRACKING DATA.<br><span style="opacity:.75">Your face may not have been detected &mdash; ' +
+				'improve lighting, sit closer, and recalibrate.</span>';
+			checkActions.style.display = 'none';
+		}
 		setToggleLabel();
 	}
 
 	function acceptCalibration() {
 		phase = 'on';
 		overlay.style.display = 'none';
+		overlay.style.background = 'rgba(0,0,0,0.55)';
 		showPreview(false);
 		clampToCanvas();
 		moveMarker();
 		setToggleLabel();
 	}
 
-	// --- webgazer boot ------------------------------------------------------------
+	// --- engine boot ---------------------------------------------------------------------
 
-	function loadScript(src) {
-		return new Promise(function (resolve, reject) {
-			var s = document.createElement('script');
-			s.src = src;
-			s.onload = resolve;
-			s.onerror = reject;
-			document.head.appendChild(s);
-		});
-	}
-
-	function loadWebgazer() {
-		var i = 0;
-		function tryNext() {
-			if (window.webgazer) return Promise.resolve();
-			if (i >= WEBGAZER_SRCS.length) return Promise.reject(new Error('load'));
-			return loadScript(WEBGAZER_SRCS[i++]).catch(tryNext);
-		}
-		return tryNext();
+	function loadVision() {
+		if (window.__rbVisionPromise) return window.__rbVisionPromise;
+		window.__rbVisionPromise = import(VISION_URL);
+		return window.__rbVisionPromise;
 	}
 
 	function showPreview(show) {
-		var w = wg();
-		if (!w) return;
-		try { w.showVideoPreview(show); } catch (e) {}
-		if (!show) {
-			var sels = ['.webgazerVideoFeed', '.webgazerVideoContainer', '.webgazerFaceOverlay', '.webgazerFaceFeedbackBox'];
-			for (var i = 0; i < sels.length; i++) {
-				try {
-					var els = document.querySelectorAll(sels[i]);
-					for (var j = 0; j < els.length; j++) els[j].style.display = 'none';
-				} catch (e) {}
-			}
+		if (videoWrap) videoWrap.style.display = show ? 'block' : 'none';
+	}
+
+	function stopEngine() {
+		if (detectRaf) { cancelAnimationFrame(detectRaf); detectRaf = null; }
+		if (moveTimer) { clearInterval(moveTimer); moveTimer = null; }
+		if (stream) {
+			var tracks = stream.getTracks();
+			for (var i = 0; i < tracks.length; i++) tracks[i].stop();
+			stream = null;
 		}
+		if (video) { video.srcObject = null; }
+		landmarker = null;
 	}
 
 	function startTracking() {
-		if (wgLoading || phase !== 'off') return;
-		wgLoading = true;
+		if (engineLoading || phase !== 'off') return;
+		engineLoading = true;
 		phase = 'loading';
 		overlay.style.display = 'block';
 		checkActions.style.display = 'none';
@@ -285,44 +412,65 @@
 		overlayText.innerHTML = 'STARTING CAMERA&hellip;<br><span style="opacity:.75">allow webcam access when your browser asks</span>';
 		setToggleLabel();
 
-		loadWebgazer().then(function () {
-			var w = wg();
-			w.params.saveDataAcrossSessions = false; // never inherit stale calibration data
-			w.setGazeListener(onGaze);
-			w.setRegression('ridge');
-			try { w.applyKalmanFilter(true); } catch (e) {}
-			return w.begin();
+		var startVideo = function () {
+			return navigator.mediaDevices.getUserMedia({
+				video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+				audio: false
+			}).then(function (s) {
+				stream = s;
+				video.srcObject = s;
+				return new Promise(function (resolve) {
+					if (video.readyState >= 2 && video.videoWidth) return resolve();
+					video.onloadeddata = function () { resolve(); };
+				});
+			});
+		};
+
+		loadVision().then(function (mp) {
+			overlayText.innerHTML = 'LOADING FACE MODEL&hellip;';
+			return mp.FilesetResolver.forVisionTasks(WASM_URL).then(function (fs) {
+				var make = function (delegate) {
+					return mp.FaceLandmarker.createFromOptions(fs, {
+						baseOptions: { modelAssetPath: MODEL_URL, delegate: delegate },
+						runningMode: 'VIDEO',
+						numFaces: 1
+					});
+				};
+				return make('GPU').catch(function () { return make('CPU'); });
+			});
+		}).then(function (lm) {
+			landmarker = lm;
+			return startVideo();
 		}).then(function () {
-			try { wg().removeMouseEventListeners(); } catch (e) {} // stop clicks elsewhere polluting the model
-			try { wg().showPredictionPoints(false); } catch (e) {}
-			try { wg().showFaceOverlay(false); } catch (e) {}
-			try { wg().showFaceFeedbackBox(false); } catch (e) {}
-			try { wg().clearData(); } catch (e) {} // wipe any old saved samples
-			wgLoading = false;
+			engineLoading = false;
 			phase = 'finding';
-			haveGaze = false;
 			showPreview(true);
 			overlayText.innerHTML = 'LOOKING FOR YOUR FACE&hellip;<br><span style="opacity:.75">sit centred in view with good lighting</span>';
 			setToggleLabel();
-			if (findTimer) clearInterval(findTimer);
+			if (detectRaf) cancelAnimationFrame(detectRaf);
+			detectLoop();
+			// as soon as the face is seen, start calibrating
 			var waited = 0;
-			findTimer = setInterval(function () {
+			var findTimer = setInterval(function () {
 				waited += 300;
-				if (haveGaze && performance.now() - lastPredAt < STALE_MS) {
-					clearInterval(findTimer); findTimer = null;
+				if (phase !== 'finding') { clearInterval(findTimer); return; }
+				if (performance.now() - lastPredAt < STALE_MS) {
+					clearInterval(findTimer);
 					dot.style.display = 'block';
 					startCalibration();
-				} else if (waited > 15000) {
-					clearInterval(findTimer); findTimer = null;
+				} else if (waited > 20000) {
+					clearInterval(findTimer);
 					overlayText.innerHTML = 'NO FACE DETECTED.<br><span style="opacity:.75">Check lighting, sit closer to the camera, then click EYE AIM again.</span>';
 				}
 			}, 300);
-		}).catch(function () {
-			wgLoading = false;
+		}).catch(function (err) {
+			engineLoading = false;
 			phase = 'off';
+			stopEngine();
 			overlay.style.display = 'none';
 			setToggleLabel();
-			alert('Eye tracking could not start. Make sure the browser allows camera access for this site, then try again.');
+			alert('Eye tracking could not start (' + (err && err.message ? err.message : 'error') +
+				'). Make sure the browser allows camera access for this site, then try again.');
 		});
 	}
 
@@ -335,12 +483,11 @@
 			case 'loading': label = 'EYE AIM: STARTING'; break;
 			case 'finding': label = 'EYE AIM: NO FACE'; break;
 			case 'calibrating': label = 'EYE AIM: CALIBRATE'; break;
-			case 'checking': label = 'EYE AIM: TEST'; break;
+			case 'checking': label = hasModel() ? 'EYE AIM: TEST' : 'EYE AIM: NO DATA'; break;
 			default: label = paused ? 'EYE AIM: PAUSED' : (staleNow ? 'EYE AIM: NO FACE' : 'EYE AIM: ON');
 		}
-		var ok = phase === 'on' && !paused && !staleNow;
 		toggleBtn.textContent = label;
-		toggleBtn.style.background = ok ? '#1a6d1a' : (phase === 'on' ? '#5b3d10' : '#5b3d10');
+		toggleBtn.style.background = (phase === 'on' && !paused && !staleNow) ? '#1a6d1a' : '#5b3d10';
 	}
 
 	function toggleTracking() {
@@ -358,11 +505,11 @@
 	}
 
 	function recalibrate() {
-		if (!wg() || wgLoading) return;
+		if (!landmarker || engineLoading) return;
 		startCalibration();
 	}
 
-	// --- main loop ------------------------------------------------------------------
+	// --- main loop -------------------------------------------------------------------------
 
 	function step() {
 		if (phase === 'on' && !paused && haveGaze) {
@@ -389,7 +536,7 @@
 		requestAnimationFrame(step);
 	}
 
-	// --- input plumbing ----------------------------------------------------------------
+	// --- input plumbing -----------------------------------------------------------------------
 
 	// While eye aim is active, real mouse input on the canvas is re-targeted to
 	// the gaze point: click starts/throws, real mouse position is ignored.
@@ -446,7 +593,7 @@
 		if (name === 'act') { e.preventDefault(); sendDown(); return; }
 		if (name === 'toggle') { e.preventDefault(); toggleTracking(); return; }
 		if (name === 'cal') { e.preventDefault(); recalibrate(); return; }
-		if (name === 'preview') { e.preventDefault(); if (wg()) showPreview(!previewVisible()); return; }
+		if (name === 'preview') { e.preventDefault(); showPreview(!previewVisible()); return; }
 		if (name === 'help') { e.preventDefault(); toggleBar(); return; }
 	}
 
@@ -460,15 +607,14 @@
 	}
 
 	function previewVisible() {
-		var v = document.querySelector('.webgazerVideoFeed');
-		return !!(v && v.style.display !== 'none' && v.offsetParent);
+		return !!(videoWrap && videoWrap.style.display !== 'none');
 	}
 
 	function toggleBar() {
 		if (bar) bar.style.display = (bar.style.display === 'none') ? '' : 'none';
 	}
 
-	// --- UI -------------------------------------------------------------------------------
+	// --- UI --------------------------------------------------------------------------------------
 
 	function buildUI() {
 		marker = document.createElement('div');
@@ -549,6 +695,20 @@
 		checkActions.appendChild(retryBtn);
 		overlay.appendChild(checkActions);
 		document.body.appendChild(overlay);
+
+		// hidden webcam preview element (shown during calibration / with V)
+		videoWrap = document.createElement('div');
+		videoWrap.style.cssText =
+			'position:fixed;right:12px;bottom:12px;z-index:2147482950;display:none;' +
+			'border:2px solid rgba(232,251,82,0.6);border-radius:8px;overflow:hidden;' +
+			'width:160px;height:120px;background:#000;';
+		video = document.createElement('video');
+		video.setAttribute('playsinline', '');
+		video.muted = true;
+		video.autoplay = true;
+		video.style.cssText = 'width:100%;height:100%;object-fit:cover;transform:scaleX(-1);';
+		videoWrap.appendChild(video);
+		document.body.appendChild(videoWrap);
 	}
 
 	function boot() {
